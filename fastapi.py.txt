@@ -1,0 +1,906 @@
+
+from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel
+from typing import Optional
+import secrets
+from quiz_app import QuizApp
+
+app = FastAPI(
+    title="Career Aptitude Quiz API",
+    description="Secure quiz system with user authentication for Medical and Computer fields",
+    version="1.0.0"
+)
+
+security = HTTPBasic()
+quiz_engine = QuizApp()
+
+# In-memory user database (in production, use a real database)
+users_db = {
+    "admin": {
+        "username": "admin",
+        "password": "admin123",
+        "full_name": "Administrator"
+    },
+    "demo": {
+        "username": "demo",
+        "password": "demo123",
+        "full_name": "Demo User"
+    }
+}
+
+# Store quiz sessions (in production, use a database or cache)
+quiz_sessions = {}
+
+
+class UserCreate(BaseModel):
+    username: str
+    password: str
+    full_name: str
+
+
+class QuizStart(BaseModel):
+    field: str  # "medical" or "computer"
+
+
+class QuizAnswer(BaseModel):
+    session_id: str
+    question_number: int
+    answer: str  # A, B, C, or D
+
+
+class UserResponse(BaseModel):
+    username: str
+    full_name: str
+    message: str
+
+
+def verify_credentials(credentials: HTTPBasicCredentials = Depends(security)):
+    """Verify user credentials using HTTP Basic Auth"""
+    username = credentials.username
+    password = credentials.password
+    
+    if username not in users_db:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    
+    user = users_db[username]
+    
+    # Use secrets.compare_digest to prevent timing attacks
+    is_password_correct = secrets.compare_digest(
+        password.encode("utf8"),
+        user["password"].encode("utf8")
+    )
+    
+    if not is_password_correct:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    
+    return user
+
+
+@app.get("/")
+def root():
+    """Root endpoint with API information"""
+    return {
+        "message": "Welcome to Career Aptitude Quiz API",
+        "version": "1.0.0",
+        "endpoints": {
+            "register": "/register (POST)",
+            "login": "/login (GET with Basic Auth)",
+            "fields": "/fields (GET)",
+            "start_quiz": "/quiz/start (POST with Basic Auth)",
+            "get_question": "/quiz/question/{session_id}/{question_number} (GET)",
+            "submit_answer": "/quiz/answer (POST)",
+            "get_results": "/quiz/results/{session_id} (GET)"
+        },
+        "default_users": {
+            "username": "demo",
+            "password": "demo123"
+        }
+    }
+
+
+@app.post("/register", response_model=UserResponse)
+def register_user(user: UserCreate):
+    """Register a new user"""
+    if user.username in users_db:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username already exists"
+        )
+    
+    if len(user.password) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 6 characters long"
+        )
+    
+    users_db[user.username] = {
+        "username": user.username,
+        "password": user.password,
+        "full_name": user.full_name
+    }
+    
+    return {
+        "username": user.username,
+        "full_name": user.full_name,
+        "message": "User registered successfully"
+    }
+
+
+@app.get("/login")
+def login(user: dict = Depends(verify_credentials)):
+    """Login endpoint - validates credentials"""
+    return {
+        "message": "Login successful",
+        "username": user["username"],
+        "full_name": user["full_name"]
+    }
+
+
+@app.get("/fields")
+def get_available_fields():
+    """Get available quiz fields"""
+    return {
+        "fields": [
+            {
+                "name": "medical",
+                "display_name": "Medical",
+                "description": "Test your medical knowledge and discover healthcare career paths",
+                "questions_count": 10
+            },
+            {
+                "name": "computer",
+                "display_name": "Computer Science",
+                "description": "Test your computer knowledge and explore tech career opportunities",
+                "questions_count": 10
+            }
+        ]
+    }
+
+
+@app.post("/quiz/start")
+def start_quiz(quiz_start: QuizStart, user: dict = Depends(verify_credentials)):
+    """Start a new quiz session"""
+    field = quiz_start.field.lower()
+    
+    if field not in ["medical", "computer"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid field. Choose 'medical' or 'computer'"
+        )
+    
+    questions = quiz_engine.get_questions(field)
+    
+    # Generate unique session ID
+    session_id = secrets.token_urlsafe(16)
+    
+    # Store session data
+    quiz_sessions[session_id] = {
+        "username": user["username"],
+        "field": field,
+        "questions": questions,
+        "current_question": 0,
+        "score": 0,
+        "answers": [],
+        "completed": False
+    }
+    
+    return {
+        "session_id": session_id,
+        "field": field,
+        "total_questions": len(questions),
+        "message": f"Quiz started! Good luck, {user['full_name']}!"
+    }
+
+
+@app.get("/quiz/question/{session_id}/{question_number}")
+def get_question(session_id: str, question_number: int):
+    """Get a specific question from the quiz"""
+    if session_id not in quiz_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Quiz session not found"
+        )
+    
+    session = quiz_sessions[session_id]
+    
+    if question_number < 1 or question_number > len(session["questions"]):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid question number. Must be between 1 and {len(session['questions'])}"
+        )
+    
+    question_data = session["questions"][question_number - 1]
+    
+    return {
+        "session_id": session_id,
+        "question_number": question_number,
+        "total_questions": len(session["questions"]),
+        "question": question_data["question"],
+        "options": question_data["options"]
+    }
+
+
+@app.post("/quiz/answer")
+def submit_answer(answer_data: QuizAnswer):
+    """Submit an answer to a quiz question"""
+    session_id = answer_data.session_id
+    
+    if session_id not in quiz_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Quiz session not found"
+        )
+    
+    session = quiz_sessions[session_id]
+    
+    if session["completed"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quiz already completed"
+        )
+    
+    question_number = answer_data.question_number
+    user_answer = answer_data.answer.upper()
+    
+    if question_number < 1 or question_number > len(session["questions"]):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid question number"
+        )
+    
+    if user_answer not in ['A', 'B', 'C', 'D']:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid answer. Must be A, B, C, or D"
+        )
+    
+    question = session["questions"][question_number - 1]
+    correct_answer = question["answer"]
+    is_correct = (user_answer == correct_answer)
+    
+    if is_correct:
+        session["score"] += 1
+    
+    session["answers"].append({
+        "question_number": question_number,
+        "user_answer": user_answer,
+        "correct_answer": correct_answer,
+        "is_correct": is_correct
+    })
+    
+    # Check if quiz is completed
+    if len(session["answers"]) == len(session["questions"]):
+        session["completed"] = True
+    
+    return {
+        "question_number": question_number,
+        "is_correct": is_correct,
+        "correct_answer": correct_answer,
+        "current_score": session["score"],
+        "questions_answered": len(session["answers"]),
+        "questions_remaining": len(session["questions"]) - len(session["answers"])
+    }
+
+
+@app.get("/quiz/results/{session_id}")
+def get_results(session_id: str):
+    """Get quiz results and career suggestions"""
+    if session_id not in quiz_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Quiz session not found"
+        )
+    
+    session = quiz_sessions[session_id]
+    
+    if not session["completed"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quiz not completed yet"
+        )
+    
+    results = quiz_engine.get_career_suggestions(
+        session["field"],
+        session["score"],
+        len(session["questions"])
+    )
+    
+    return {
+        "session_id": session_id,
+        "username": session["username"],
+        "field": session["field"],
+        "score": results["score"],
+        "total": results["total"],
+        "percentage": results["percentage"],
+        "performance_level": results["level"],
+        "description": results["description"],
+        "recommended_careers": results["careers"],
+        "expected_salary": results["salary"],
+        "detailed_answers": session["answers"]
+    }
+
+
+@app.delete("/quiz/session/{session_id}")
+def delete_session(session_id: str, user: dict = Depends(verify_credentials)):
+    """Delete a quiz session"""
+    if session_id not in quiz_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Quiz session not found"
+        )
+    
+    session = quiz_sessions[session_id]
+    
+    # Verify user owns this session
+    if session["username"] != user["username"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have permission to delete this session"
+        )
+    
+    del quiz_sessions[session_id]
+    
+    return {"message": "Session deleted successfully"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Quiz Application Core Module
+
+class QuizApp:
+    def __init__(self):
+        self.medical_questions = [
+            {
+                "question": "What is the normal human body temperature in Celsius?",
+                "options": ["A. 35°C", "B. 37°C", "C. 39°C", "D. 40°C"],
+                "answer": "B"
+            },
+            {
+                "question": "Which organ is responsible for pumping blood throughout the body?",
+                "options": ["A. Liver", "B. Kidney", "C. Heart", "D. Lungs"],
+                "answer": "C"
+            },
+            {
+                "question": "What is the largest organ in the human body?",
+                "options": ["A. Brain", "B. Liver", "C. Skin", "D. Heart"],
+                "answer": "C"
+            },
+            {
+                "question": "How many bones are in the adult human body?",
+                "options": ["A. 186", "B. 206", "C. 226", "D. 246"],
+                "answer": "B"
+            },
+            {
+                "question": "What type of blood cells fight infection?",
+                "options": ["A. Red blood cells", "B. Platelets", "C. White blood cells", "D. Plasma"],
+                "answer": "C"
+            },
+            {
+                "question": "What is the medical term for high blood pressure?",
+                "options": ["A. Hypotension", "B. Hypertension", "C. Diabetes", "D. Anemia"],
+                "answer": "B"
+            },
+            {
+                "question": "Which vitamin is produced when skin is exposed to sunlight?",
+                "options": ["A. Vitamin A", "B. Vitamin C", "C. Vitamin D", "D. Vitamin E"],
+                "answer": "C"
+            },
+            {
+                "question": "What is the basic unit of the nervous system?",
+                "options": ["A. Nephron", "B. Neuron", "C. Alveoli", "D. Cell"],
+                "answer": "B"
+            },
+            {
+                "question": "What is the normal resting heart rate for adults (beats per minute)?",
+                "options": ["A. 40-50", "B. 60-100", "C. 110-130", "D. 140-160"],
+                "answer": "B"
+            },
+            {
+                "question": "Which gland regulates metabolism?",
+                "options": ["A. Pituitary", "B. Adrenal", "C. Thyroid", "D. Pancreas"],
+                "answer": "C"
+            }
+        ]
+        
+        self.computer_questions = [
+            {
+                "question": "What does CPU stand for?",
+                "options": ["A. Central Processing Unit", "B. Computer Personal Unit", "C. Central Program Utility", "D. Computer Processing Unit"],
+                "answer": "A"
+            },
+            {
+                "question": "Which programming language is known for web development?",
+                "options": ["A. C++", "B. Java", "C. JavaScript", "D. Assembly"],
+                "answer": "C"
+            },
+            {
+                "question": "What does RAM stand for?",
+                "options": ["A. Random Access Memory", "B. Read Access Memory", "C. Rapid Access Memory", "D. Remote Access Memory"],
+                "answer": "A"
+            },
+            {
+                "question": "Which of these is an operating system?",
+                "options": ["A. Python", "B. Linux", "C. Oracle", "D. Java"],
+                "answer": "B"
+            },
+            {
+                "question": "What is the binary equivalent of decimal 8?",
+                "options": ["A. 1000", "B. 1010", "C. 1100", "D. 1111"],
+                "answer": "A"
+            },
+            {
+                "question": "What does HTTP stand for?",
+                "options": ["A. HyperText Transfer Protocol", "B. High Transfer Text Protocol", "C. HyperText Transmission Process", "D. Home Tool Transfer Protocol"],
+                "answer": "A"
+            },
+            {
+                "question": "Which company developed the Windows operating system?",
+                "options": ["A. Apple", "B. Google", "C. Microsoft", "D. IBM"],
+                "answer": "C"
+            },
+            {
+                "question": "What is the smallest unit of data in a computer?",
+                "options": ["A. Byte", "B. Bit", "C. Kilobyte", "D. Megabyte"],
+                "answer": "B"
+            },
+            {
+                "question": "What does SQL stand for?",
+                "options": ["A. Structured Query Language", "B. Simple Query Language", "C. Standard Query Language", "D. Sequential Query Language"],
+                "answer": "A"
+            },
+            {
+                "question": "Which of these is a programming paradigm?",
+                "options": ["A. Object-Oriented", "B. Microsoft Office", "C. Windows", "D. Database"],
+                "answer": "A"
+            }
+        ]
+        
+        self.medical_careers = {
+            "high": {
+                "careers": ["Doctor/Physician", "Surgeon", "Medical Specialist"],
+                "salary": "$200,000 - $400,000 per year",
+                "description": "You have excellent medical knowledge! Consider pursuing advanced medical careers."
+            },
+            "medium": {
+                "careers": ["Registered Nurse", "Pharmacist", "Physical Therapist", "Medical Technologist"],
+                "salary": "$60,000 - $120,000 per year",
+                "description": "You have good medical knowledge! Consider healthcare support roles."
+            },
+            "low": {
+                "careers": ["Medical Assistant", "Nursing Assistant", "Pharmacy Technician"],
+                "salary": "$30,000 - $50,000 per year",
+                "description": "You have basic medical knowledge. Start with entry-level healthcare positions."
+            }
+        }
+        
+        self.computer_careers = {
+            "high": {
+                "careers": ["Software Engineer", "Data Scientist", "Cloud Architect", "AI/ML Engineer"],
+                "salary": "$120,000 - $250,000 per year",
+                "description": "Excellent computer knowledge! You're ready for advanced tech roles."
+            },
+            "medium": {
+                "careers": ["Web Developer", "IT Support Specialist", "Database Administrator", "Quality Assurance Analyst"],
+                "salary": "$55,000 - $95,000 per year",
+                "description": "Good computer knowledge! Consider mid-level technical positions."
+            },
+            "low": {
+                "careers": ["Help Desk Technician", "Junior Developer", "IT Support Assistant"],
+                "salary": "$35,000 - $55,000 per year",
+                "description": "Basic computer knowledge. Start with entry-level IT positions."
+            }
+        }
+    
+    def get_questions(self, field):
+        if field.lower() == "medical":
+            return self.medical_questions
+        elif field.lower() == "computer":
+            return self.computer_questions
+        else:
+            return None
+    
+    def calculate_performance_level(self, score, total):
+        percentage = (score / total) * 100
+        if percentage >= 70:
+            return "high"
+        elif percentage >= 40:
+            return "medium"
+        else:
+            return "low"
+    
+    def get_career_suggestions(self, field, score, total):
+        level = self.calculate_performance_level(score, total)
+        percentage = (score / total) * 100
+        
+        if field.lower() == "medical":
+            career_info = self.medical_careers[level]
+        else:
+            career_info = self.computer_careers[level]
+        
+        return {
+            "score": score,
+            "total": total,
+            "percentage": round(percentage, 2),
+            "level": level,
+            "careers": career_info["careers"],
+            "salary": career_info["salary"],
+            "description": career_info["description"]
+        }
+    
+    def display_question(self, question_data, question_number):
+        print(f"\nQuestion {question_number}: {question_data['question']}")
+        for option in question_data['options']:
+            print(f"  {option}")
+    
+    def run_quiz(self, username, field):
+        print(f"\n{'='*60}")
+        print(f"Welcome {username}! Starting {field.upper()} Quiz")
+        print(f"{'='*60}\n")
+        
+        questions = self.get_questions(field)
+        if not questions:
+            print("Invalid field selected!")
+            return None
+        
+        score = 0
+        total_questions = len(questions)
+        
+        for i, question in enumerate(questions, 1):
+            self.display_question(question, i)
+            
+            while True:
+                answer = input("\nYour answer (A/B/C/D): ").strip().upper()
+                if answer in ['A', 'B', 'C', 'D']:
+                    break
+                print("Invalid input! Please enter A, B, C, or D.")
+            
+            if answer == question['answer']:
+                score += 1
+                print("✓ Correct!")
+            else:
+                print(f"✗ Incorrect! The correct answer was {question['answer']}")
+        
+        return self.get_career_suggestions(field, score, total_questions)
+    
+    def display_results(self, results):
+        print(f"\n{'='*60}")
+        print("QUIZ RESULTS & CAREER SUGGESTIONS")
+        print(f"{'='*60}")
+        print(f"Score: {results['score']}/{results['total']} ({results['percentage']}%)")
+        print(f"Performance Level: {results['level'].upper()}")
+        print(f"\n{results['description']}")
+        print(f"\nRecommended Career Paths:")
+        for career in results['careers']:
+            print(f"  • {career}")
+        print(f"\nExpected Salary Range: {results['salary']}")
+        print(f"{'='*60}\n")
+
+
+def main():
+    """Standalone quiz application without authentication"""
+    quiz = QuizApp()
+    
+    print("="*60)
+    print("CAREER APTITUDE QUIZ SYSTEM")
+    print("="*60)
+    
+    # Get user name
+    username = input("\nEnter your name: ").strip()
+    if not username:
+        username = "Guest"
+    
+    # Get field choice
+    print("\nAvailable Fields:")
+    print("1. Medical")
+    print("2. Computer")
+    
+    while True:
+        choice = input("\nSelect your field (1 or 2): ").strip()
+        if choice == "1":
+            field = "medical"
+            break
+        elif choice == "2":
+            field = "computer"
+            break
+        else:
+            print("Invalid choice! Please enter 1 or 2.")
+    
+    # Run quiz
+    results = quiz.run_quiz(username, field)
+    
+    if results:
+        quiz.display_results(results)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+Test Client for Career Aptitude Quiz API
+This script demonstrates how to interact with the API
+"""
+import requests
+from requests.auth import HTTPBasicAuth
+import json
+
+
+class QuizClient:
+    def __init__(self, base_url="http://localhost:8000"):
+        self.base_url = base_url
+        self.session_id = None
+        self.username = None
+        self.password = None
+    
+    def register(self, username, password, full_name):
+        """Register a new user"""
+        url = f"{self.base_url}/register"
+        data = {
+            "username": username,
+            "password": password,
+            "full_name": full_name
+        }
+        
+        response = requests.post(url, json=data)
+        
+        if response.status_code == 200:
+            print(f"✓ Registration successful!")
+            print(f"  Username: {username}")
+            return True
+        else:
+            print(f"✗ Registration failed: {response.json()['detail']}")
+            return False
+    
+    def login(self, username, password):
+        """Login with credentials"""
+        url = f"{self.base_url}/login"
+        
+        response = requests.get(url, auth=HTTPBasicAuth(username, password))
+        
+        if response.status_code == 200:
+            self.username = username
+            self.password = password
+            result = response.json()
+            print(f"✓ Login successful!")
+            print(f"  Welcome, {result['full_name']}!")
+            return True
+        else:
+            print(f"✗ Login failed: {response.json()['detail']}")
+            return False
+    
+    def get_fields(self):
+        """Get available quiz fields"""
+        url = f"{self.base_url}/fields"
+        response = requests.get(url)
+        
+        if response.status_code == 200:
+            fields = response.json()["fields"]
+            print("\n Available Fields:")
+            for field in fields:
+                print(f"  • {field['display_name']}: {field['description']}")
+            return fields
+        return None
+    
+    def start_quiz(self, field):
+        """Start a new quiz"""
+        url = f"{self.base_url}/quiz/start"
+        data = {"field": field}
+        
+        response = requests.post(
+            url,
+            json=data,
+            auth=HTTPBasicAuth(self.username, self.password)
+        )
+        
+        if response.status_code == 200:
+            result = response.json()
+            self.session_id = result["session_id"]
+            print(f"\n✓ Quiz started!")
+            print(f"  Field: {result['field'].upper()}")
+            print(f"  Total Questions: {result['total_questions']}")
+            return True
+        else:
+            print(f"✗ Failed to start quiz: {response.json()['detail']}")
+            return False
+    
+    def get_question(self, question_number):
+        """Get a specific question"""
+        url = f"{self.base_url}/quiz/question/{self.session_id}/{question_number}"
+        response = requests.get(url)
+        
+        if response.status_code == 200:
+            return response.json()
+        else:
+            print(f"✗ Failed to get question: {response.json()['detail']}")
+            return None
+    
+    def submit_answer(self, question_number, answer):
+        """Submit an answer"""
+        url = f"{self.base_url}/quiz/answer"
+        data = {
+            "session_id": self.session_id,
+            "question_number": question_number,
+            "answer": answer
+        }
+        
+        response = requests.post(url, json=data)
+        
+        if response.status_code == 200:
+            return response.json()
+        else:
+            print(f"✗ Failed to submit answer: {response.json()['detail']}")
+            return None
+    
+    def get_results(self):
+        """Get quiz results"""
+        url = f"{self.base_url}/quiz/results/{self.session_id}"
+        response = requests.get(url)
+        
+        if response.status_code == 200:
+            return response.json()
+        else:
+            print(f"✗ Failed to get results: {response.json()['detail']}")
+            return None
+    
+    def run_interactive_quiz(self):
+        """Run an interactive quiz session"""
+        if not self.session_id:
+            print("Please start a quiz first!")
+            return
+        
+        # Get first question to determine total questions
+        first_q = self.get_question(1)
+        if not first_q:
+            return
+        
+        total_questions = first_q["total_questions"]
+        
+        print(f"\n{'='*60}")
+        print("QUIZ TIME!")
+        print(f"{'='*60}\n")
+        
+        for i in range(1, total_questions + 1):
+            question_data = self.get_question(i)
+            
+            if not question_data:
+                break
+            
+            print(f"\nQuestion {i}/{total_questions}:")
+            print(f"{question_data['question']}")
+            
+            for option in question_data['options']:
+                print(f"  {option}")
+            
+            while True:
+                answer = input("\nYour answer (A/B/C/D): ").strip().upper()
+                if answer in ['A', 'B', 'C', 'D']:
+                    break
+                print("Invalid input! Please enter A, B, C, or D.")
+            
+            result = self.submit_answer(i, answer)
+            
+            if result:
+                if result['is_correct']:
+                    print("✓ Correct!")
+                else:
+                    print(f"✗ Incorrect! The correct answer was {result['correct_answer']}")
+                
+                print(f"Score: {result['current_score']}/{i}")
+        
+        # Get and display results
+        results = self.get_results()
+        
+        if results:
+            print(f"\n{'='*60}")
+            print("FINAL RESULTS & CAREER SUGGESTIONS")
+            print(f"{'='*60}")
+            print(f"Field: {results['field'].upper()}")
+            print(f"Score: {results['score']}/{results['total']} ({results['percentage']}%)")
+            print(f"Performance Level: {results['performance_level'].upper()}")
+            print(f"\n{results['description']}")
+            print(f"\nRecommended Career Paths:")
+            for career in results['recommended_careers']:
+                print(f"  • {career}")
+            print(f"\nExpected Salary Range: {results['expected_salary']}")
+            print(f"{'='*60}\n")
+
+
+def main():
+    """Main function to demonstrate API usage"""
+    client = QuizClient()
+    
+    print("="*60)
+    print("CAREER APTITUDE QUIZ - API CLIENT")
+    print("="*60)
+    
+    # Menu
+    while True:
+        print("\n1. Register new user")
+        print("2. Login with existing user")
+        print("3. Use demo account (username: demo, password: demo123)")
+        print("4. Exit")
+        
+        choice = input("\nSelect option: ").strip()
+        
+        if choice == "1":
+            username = input("Enter username: ").strip()
+            password = input("Enter password: ").strip()
+            full_name = input("Enter full name: ").strip()
+            
+            if client.register(username, password, full_name):
+                if client.login(username, password):
+                    break
+        
+        elif choice == "2":
+            username = input("Enter username: ").strip()
+            password = input("Enter password: ").strip()
+            
+            if client.login(username, password):
+                break
+        
+        elif choice == "3":
+            if client.login("demo", "demo123"):
+                break
+        
+        elif choice == "4":
+            print("Goodbye!")
+            return
+    
+    # Get available fields
+    client.get_fields()
+    
+    # Select field
+    print("\nSelect a field:")
+    print("1. Medical")
+    print("2. Computer")
+    
+    while True:
+        field_choice = input("\nYour choice (1 or 2): ").strip()
+        if field_choice == "1":
+            field = "medical"
+            break
+        elif field_choice == "2":
+            field = "computer"
+            break
+        else:
+            print("Invalid choice! Please enter 1 or 2.")
+    
+    # Start and run quiz
+    if client.start_quiz(field):
+        client.run_interactive_quiz()
+
+
+if __name__ == "__main__":
+    main()
